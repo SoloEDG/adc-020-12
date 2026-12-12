@@ -16,3 +16,69 @@ make bench
 输入数据为本项目合成观察，无现实个体数据。项目源码为本次原创，采用 MIT 许可。模型背景参见 lifelines 的 PiecewiseExponentialFitter / AalenJohansenFitter 文档；未复制其代码。
 
 多进程浮点汇合允许末位舍入差异；固定负载测试以绝对误差 1e-13 对照集中训练，不承诺跨分片逐位相同。
+
+## 纵向分区的竞争风险训练（vertical federation）
+
+`survival/federated.py` 定义数据边界与本地计算；`survival/federation.py` 用真实
+OS 进程运行同一协议；`survival/reference.py` 只作为数值对照的集中训练参照；
+`survival/synthdata.py` 生成合成分片（种子 31、固定人数/段数/原因数）；`survival/benchmark.py`
+是端到端基准与三项验证。
+
+### 归属由输入给定
+
+`FederationSpec` 接收每机构 `OwnerSpec(name, columns, has_intercept, has_events)`：
+特征列与参数列的归属完全来自输入，重复列、多家截距、多家事件持有者、无数据机构都会被拒绝。
+每个 `OwnerState` 只保存自己列的参数与动量；`initial_state` 拒绝外来列。
+
+### 每段每原因的对数强度
+
+```
+lambda[b][c] = sum_owner ( 本机构本地线性得分 ) + 公共截距[b][c]   （截距只由一个所有者的状态贡献一次）
+```
+
+`compose_scores` 按机构名聚合而不是按到达顺序，因此到达顺序不同不改变结果。
+
+### 跨机构可交换的量
+
+* 身份/修订名册（用于求共同可参与集合）；
+* 每人本地线性得分（形成联合对数强度的中间量）；
+* 联合预测量对该对数强度的导数 `d loss / d lambda`（由唯一持有 entry/exit/cause 的机构计算，
+  连同其自身需要的删失/事件指示），以及预测时所需的时间窗与权重；
+* 参数版本戳、提交证明与确认。
+
+原始特征行、逐人梯度不出本机构。`audit_transport` 逐信封枚举允许的字段并检查共享数值块
+都是“每人一行的扁平向量”，字段映射形式的原始行或逐人梯度会被判为违规。保密边界是原始数据和
+逐人梯度；共享中间数值不声称具备差分隐私。
+
+### 参与资格与填充
+
+`eligible_roster`/`audit_roster` 对每个身份逐项给出持有者、修订一致性、缺失者与原因：
+只有全部机构持有同一修订的真实记录才进入本轮；缺一家的个人不会部分参加；任何机构的
+`{"padding": true}` 填充行不携带身份、不进入名册、不获得风险资格。`run_round` 的报告中包含
+`roster`、`roster_digest`、`roster_report_digest` 与逐人 `roster_report`，可直接核对。
+
+### 版本、失败与可见性
+
+一轮分为 prepare → score → event → stage → commit。每个请求都带基版本，机构拒绝过期基版本；
+提交版本是所有机构 staged 指纹的摘要，每个机构自己重算并核对后才提升 staged 状态。
+任何失败或版本不一致都会触发 `abort`，staged 状态被丢弃，committed 版本不变，预测不可见未提交结果。
+重试从同一基版本开始；持有旧检查点重启的机构会因版本不一致使本轮失败，而不会与新模型混合。
+
+### 命令
+
+```sh
+make check            # 单元 + 真实多进程测试
+make federal-check    # 小型真实进程端到端检查
+make federal-bench    # 2000 人 / 4 进程 / 16 段 / 3 原因 / 5 轮完整基准
+python -m survival.federation_cli --spec spec.json --steps 5 --predict id1,id2 --stop 16
+```
+
+`make federal-bench` 输出每轮耗时与中位数、各节点峰值 RSS、启动与通信耗时（单列）、
+集中参照的耗时与峰值、以及观察损失/各机构参数与动量/截止预测的最大误差（要求 ≤ 1e-12）、
+传输边界审计、身份错配检出与中断前后可见性三项验证结果。参照为“按相同数据边界逐对象独立
+计算再合法汇合”的集中实现；`cost_comparison` 比较分区协议每轮中位耗时与该参照的单步耗时，
+通信与启动另行列出。完整基准在本机（4 个真实进程、2000 人、16 段、3 原因、每机构 8 列、
+5 轮）中位每轮约 0.43 s，参照整体（等价于 5 个对象级步骤）约 1.95 s；协议 5 轮合计约
+2.14 s，其中通信与启动另计（启动约 40 ms，5 轮信封合计约 22.8 MB 下行 / 63.0 MB 上行）。
+参照的逐对象实现是纯 Python，分区侧每机构的数值工作由独立进程并行承担，所以按轮同口径比较
+分区中位耗时低于参照总耗时。
